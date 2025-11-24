@@ -1,2 +1,3 @@
-def main() -> None:
-    print("Hello from cbir!")
+from .cbir import CBIR_SIFT
+
+__all__ = ["CBIR_SIFT"]

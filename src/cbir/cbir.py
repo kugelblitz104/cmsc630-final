@@ -5,6 +5,8 @@ from typing import Dict, List, Sequence, Tuple
 
 import cv2
 import numpy as np
+from tqdm import tqdm
+from tqdm.contrib.logging import logging_redirect_tqdm
 
 logging.basicConfig(level=logging.INFO)
 
@@ -24,7 +26,7 @@ class CBIR_SIFT:
             index_path (Path, optional): where to load/store index. Defaults to DATA_DIR/"sift_index.pkl".
         """
         self.sift = cv2.SIFT.create(nfeatures=n_features)
-        self.bf = cv2.BFMatcher(cv2.NORM_L2, crossCheck=True)
+        self.bf = cv2.BFMatcher(cv2.NORM_L2, crossCheck=False)
         self.index: Dict[str, np.ndarray] = {}
         self.index_path = index_path
 
@@ -64,16 +66,17 @@ class CBIR_SIFT:
         logger.info(f"✅ Found {len(image_files)} images in {image_dir}")
 
         # extract features and build index
-        for img_path in image_files:
-            try:
-                _, descriptors = self.extract_features(img_path)
-                if descriptors is not None:
-                    self.index[str(img_path)] = descriptors
-                    logger.info(f"✅ Indexed {img_path}")
-                else:
-                    logger.warning(f"⚠️ No descriptors found for {img_path}")
-            except Exception as e:
-                logger.error(f"❌ Error processing {img_path}: {e}")
+        with logging_redirect_tqdm():
+            for img_path in tqdm(image_files):
+                try:
+                    _, descriptors = self.extract_features(img_path)
+                    if descriptors is not None:
+                        self.index[str(img_path)] = descriptors
+                        logger.debug(f"✅ Indexed {img_path}")
+                    else:
+                        logger.warning(f"⚠️ No descriptors found for {img_path}")
+                except Exception as e:
+                    logger.error(f"❌ Error processing {img_path}: {e}")
 
         logger.info(f"✅ Indexed {len(self.index)} images")
 
@@ -135,11 +138,12 @@ class CBIR_SIFT:
 
         # compute similarity scores for all indexed images
         similarities = []
-        for img_path_str, descriptors in self.index.items():
-            score = self.compute_similarity(
-                query_descriptors, descriptors, ratio_threshold
-            )
-            similarities.append((Path(img_path_str), score))
+        with logging_redirect_tqdm():
+            for img_path_str, descriptors in tqdm(self.index.items()):
+                score = self.compute_similarity(
+                    query_descriptors, descriptors, ratio_threshold
+                )
+                similarities.append((Path(img_path_str), score))
 
         # Sort by similarity score in descending order
         similarities.sort(key=lambda x: x[1], reverse=True)
@@ -149,14 +153,19 @@ class CBIR_SIFT:
         self,
         query_image_path: Path,
         results: List[Tuple[Path, float]],
+        save_to_file: bool = False,
         output_path: Path = DATA_DIR / "results",
-    ) -> None:
+    ) -> np.ndarray | None:
         """Visualize the search results
 
         Args:
             query_image_path (Path): path to the query image
             results (List[Tuple[Path, float]]): list of tuples containing image paths and similarity scores
             output_path (Path, optional): directory to save the visualized results. Defaults to DATA_DIR / "results".
+            save_to_file (bool, optional): whether to save the result to a file. Defaults to True.
+
+        Returns:
+            np.ndarray: the visualization grid image
         """
         query_image = cv2.imread(str(query_image_path))
 
@@ -178,7 +187,11 @@ class CBIR_SIFT:
             thickness=2,
         )
 
-        images = [query_resized]
+        # Create query row (first row with just the query image)
+        query_row_images = [query_resized]
+
+        # Create result images
+        result_images = []
         for img_path, score in results:
             result_image = cv2.imread(str(img_path))
 
@@ -186,8 +199,10 @@ class CBIR_SIFT:
                 logger.error(f"❌ Could not read result image: {img_path}")
                 continue
 
+            img_resized = cv2.resize(result_image, (w, h))
+
             cv2.putText(
-                img=result_image,
+                img=img_resized,
                 text=f"Score: {score}",
                 org=(10, 30),
                 fontFace=cv2.FONT_HERSHEY_SIMPLEX,
@@ -195,32 +210,48 @@ class CBIR_SIFT:
                 color=(255, 0, 0),
                 thickness=2,
             )
-            images.append(result_image)
+            result_images.append(img_resized)
 
         n_cols = 5
-        n_rows = 1 + (
-            (len(images) + n_cols - 2) // n_cols
-        )  # extra row for query, ceiling division
 
-        # pad with black images if necessary
-        while len(images) < n_rows * n_cols:
-            images.append(np.zeros_like((h, w, 3), dtype=np.uint8))
+        # Pad query row with black images
+        while len(query_row_images) < n_cols:
+            query_row_images.append(np.zeros((h, w, 3), dtype=np.uint8))
 
-        # make each row
+        # Calculate rows needed for results
+        n_result_rows = (
+            (len(result_images) + n_cols - 1) // n_cols if result_images else 0
+        )
+
+        # Pad result images if necessary
+        while len(result_images) < n_result_rows * n_cols:
+            result_images.append(np.zeros((h, w, 3), dtype=np.uint8))
+
+        # Build rows
         rows = []
-        for i in range(n_rows):
-            row = np.hstack(images[i * n_cols : (i + 1) * n_cols])
+
+        # Add query row
+        query_row = np.hstack(query_row_images)
+        rows.append(query_row)
+
+        # Add result rows
+        for i in range(n_result_rows):
+            row = np.hstack(result_images[i * n_cols : (i + 1) * n_cols])
             rows.append(row)
 
         grid = np.vstack(rows)
 
-        # Ensure output directory exists
-        output_path.mkdir(parents=True, exist_ok=True)
+        # Save the grid image if requested
+        if save_to_file:
+            # Ensure output directory exists
+            output_path.mkdir(parents=True, exist_ok=True)
 
-        # Save the grid image
-        output_file = output_path / f"results_{query_image_path.stem}.jpg"
-        cv2.imwrite(str(output_file), grid)
-        logger.info(f"✅ Results saved to {output_file}")
+            # Save the grid image
+            output_file = output_path / f"results_{query_image_path.stem}.jpg"
+            cv2.imwrite(str(output_file), grid)
+            logger.info(f"✅ Results saved to {output_file}")
+
+        return cv2.cvtColor(grid, cv2.COLOR_BGR2RGB)
 
     def save_index(self) -> None:
         """Save index to path"""
