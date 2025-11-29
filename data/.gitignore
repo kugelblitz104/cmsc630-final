@@ -1,3 +1,5 @@
 # Don't commit data to git
 images/
+results/
 *.zip
+*pkl

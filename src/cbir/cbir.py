@@ -1,6 +1,7 @@
 import logging
 import pickle
 from pathlib import Path
+import time
 from typing import Dict, List, Sequence, Tuple
 
 import cv2
@@ -112,7 +113,11 @@ class CBIR_SIFT:
         return len(good_matches)
 
     def search(
-        self, query_image_path: Path, top_k: int = 5, ratio_threshold: float = 0.75
+        self,
+        query_image_path: Path,
+        top_k: int = 5,
+        ratio_threshold: float = 0.75,
+        show_progress: bool = True,
     ) -> List[Tuple[Path, float]]:
         """Search for similar images in the index
 
@@ -139,7 +144,9 @@ class CBIR_SIFT:
         # compute similarity scores for all indexed images
         similarities = []
         with logging_redirect_tqdm():
-            for img_path_str, descriptors in tqdm(self.index.items()):
+            for img_path_str, descriptors in tqdm(
+                self.index.items(), disable=not show_progress
+            ):
                 score = self.compute_similarity(
                     query_descriptors, descriptors, ratio_threshold
                 )
@@ -267,3 +274,59 @@ class CBIR_SIFT:
         with open(self.index_path, "rb") as f:
             self.index = pickle.load(f)
         logger.info(f"✅ Index loaded from {self.index_path}")
+
+    def calculate_metrics(self, num_queries: int = 50, top_k: int = 10) -> None:
+        """Calculate and log basic metrics:
+
+        Args:
+            num_queries (int, optional): number of random queries to evaluate. Defaults to 50.
+
+        Returns:
+            - Average Retrival Time
+            - Mean Average Precision (mAP)
+            - Top 1 Accuracy
+        """
+        if not self.index or len(self.index.keys()) == 0:
+            logger.error(
+                "❌ Index is empty. Please build or load the index before calculating metrics"
+            )
+            return
+
+        # choose 50 random images from the index as queries
+        image_paths = list(self.index.keys())
+        selected_queries = np.random.choice(
+            image_paths, size=min(num_queries, len(image_paths)), replace=False
+        )
+
+        total_retrieval_time = 0.0
+        total_average_precision = 0.0
+        top_1_correct = 0
+        # enumerate through queries
+        with logging_redirect_tqdm():
+            for path_str in tqdm(selected_queries):
+                path = Path(path_str)
+                # Extract class from filename (assumes format: class_*.ext)
+                target_class = path.stem.split("_")[0]
+
+                start_time = time.perf_counter()
+                results = self.search(path, top_k=top_k, show_progress=False)
+                end_time = time.perf_counter()
+
+                retrieval_time = end_time - start_time
+                total_retrieval_time += retrieval_time
+
+                # Extract classes from results
+                retrieved_classes = [res[0].stem.split("_")[0] for res in results]
+                top_1_correct += int(retrieved_classes[0] == target_class)
+
+                # Calculate precision: number of relevant results / total results
+                average_precision = retrieved_classes.count(target_class) / top_k
+                total_average_precision += average_precision
+
+        avg_retrieval_time = total_retrieval_time / len(selected_queries)
+        mean_average_precision = total_average_precision / len(selected_queries)
+        top_1_accuracy = top_1_correct / len(selected_queries)
+
+        logger.info(f"✅ Average Retrieval Time: {avg_retrieval_time:.4f} seconds")
+        logger.info(f"✅ Mean Average Precision (mAP): {mean_average_precision:.4f}")
+        logger.info(f"✅ Top-1 Accuracy: {top_1_accuracy:.4f}")
